@@ -69,6 +69,13 @@ a wrong tempo value and a chart whose notes avoided the attacks both landed at 2
 - The decoder matters: BASS and ffmpeg differ by up to 12 ms on some MP3s because of how each
   handles the decoder delay, so measure on the same timeline the player uses.
 
+## Documentation
+
+- [How it works](Documentation~/HowItWorks.md) — 中文，写给不熟悉信号处理的读者：它在量什么、
+  怎么量、什么时候不该信它。
+- [MajdataPlay integration](Documentation~/MajdataPlay.md) — the exact files and code to wire it
+  into the player.
+
 ## Integrating into MajdataPlay
 
 This package only needs PCM and the chart, so MajdataPlay needs one addition to its audio layer to
