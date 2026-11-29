@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 
 namespace MajOffset
@@ -331,13 +331,14 @@ namespace MajOffset
                 sections.Add(section);
 
                 var needed = options.MinimumSectionBeats * period;
-                if (stop - start < needed || start < 0 || start >= end)
+                stop = Math.Min(stop, end);
+                var audible = Math.Max(start, 0.0);
+                if (stop - audible < needed || audible >= end)
                 {
                     continue;
                 }
 
-                stop = Math.Min(stop, end);
-                var (from, to) = FrameRange(envelope.Time, start, stop);
+                var (from, to) = FrameRange(envelope.Time, audible, stop);
                 if (to - from < 64)
                 {
                     continue;
@@ -381,7 +382,21 @@ namespace MajOffset
                 };
             }
 
-            var mean = weightedDelta / weightSum;
+            // A weighted median keeps one flipped or drifting section from dragging the whole chart.
+            measured.Sort((a, b) => a.Section.DeltaMilliseconds.CompareTo(b.Section.DeltaMilliseconds));
+            var half = weightSum / 2;
+            var running = 0.0;
+            var median = measured[^1].Section.DeltaMilliseconds;
+            foreach (var (section, weight) in measured)
+            {
+                running += weight;
+                if (running >= half)
+                {
+                    median = section.DeltaMilliseconds;
+                    break;
+                }
+            }
+
             var min = double.MaxValue;
             var max = double.MinValue;
             foreach (var (section, _) in measured)
@@ -396,9 +411,9 @@ namespace MajOffset
                 Bpm = tempo[0].Bpm,
                 PeriodMilliseconds = period0 * 1000.0,
                 GivenOffsetSeconds = givenOffsetSeconds,
-                EstimatedOffsetSeconds = givenOffsetSeconds + mean / 1000.0,
-                DeltaMilliseconds = mean,
-                PeakDeltaMilliseconds = mean,
+                EstimatedOffsetSeconds = givenOffsetSeconds + median / 1000.0,
+                DeltaMilliseconds = median,
+                PeakDeltaMilliseconds = median,
                 Coherence = coherenceSum / weightSum,
                 WindowStdMilliseconds = double.NaN,
                 SectionSpreadMilliseconds = max - min,
@@ -505,7 +520,7 @@ namespace MajOffset
                 }
 
                 var distance = Math.Abs(PhaseEstimator.Wrap(candidate.Phase - candidates[0].Phase, period));
-                if (distance >= 0.2 * period && distance <= 0.3 * period)
+                if (distance >= 0.2 * period)
                 {
                     return true;
                 }
