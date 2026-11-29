@@ -32,7 +32,7 @@ namespace MajOffset
         public int MinimumNotes { get; set; } = 8;
 
         /// <summary>Gets or sets the scatter above which the notes are considered inconsistent, in milliseconds.</summary>
-        public double UnreliableScatterMilliseconds { get; set; } = 15.0;
+        public double UnreliableScatterMilliseconds { get; set; } = 20.0;
 
         /// <summary>Gets or sets the scatter above which the result is only reported as medium, in milliseconds.</summary>
         public double MediumScatterMilliseconds { get; set; } = 8.0;
@@ -106,7 +106,7 @@ namespace MajOffset
                     return OffsetConfidence.Unreliable;
                 }
 
-                if (!(NoteScatterMilliseconds <= 15.0) || BeyondWindow ||
+                if (!(NoteScatterMilliseconds <= 20.0) || BeyondWindow ||
                     (!double.IsNaN(DriftMilliseconds) && DriftMilliseconds > 25.0))
                 {
                     return OffsetConfidence.Unreliable;
@@ -143,7 +143,7 @@ namespace MajOffset
         public const int SampleRate = 16000;
 
         /// <summary>The smallest search radius, in seconds, used when the notes are very dense.</summary>
-        private const double MinWindowSeconds = 0.04;
+        private const double MinWindowSeconds = 0.10;
 
         /// <summary>The largest search radius, in seconds. Beyond this the answer is not a small correction any more.</summary>
         private const double MaxWindowSeconds = 0.2;

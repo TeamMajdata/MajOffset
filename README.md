@@ -50,7 +50,7 @@ detected, not averaged away:
 
 | Signal | Meaning |
 |---|---|
-| `NoteScatterMilliseconds > 15` | the notes do not agree on any one offset |
+| `NoteScatterMilliseconds > 20` | the notes do not agree on any one offset |
 | `CombContrast < 1.10` | no offset stands out at all (the notes are not on attacks) |
 | `DriftMilliseconds > 25` | one part of the chart disagrees with another (12–25 only drops to `Medium`) |
 | `BeyondWindow` | the best fit is at the edge, so the real answer is probably larger |
@@ -68,6 +68,12 @@ a wrong tempo value and a chart whose notes avoided the attacks both landed at 2
 - **Absolute accuracy** is around ±5 ms; comparisons between two measurements are good to ~2 ms.
 - The decoder matters: BASS and ffmpeg differ by up to 12 ms on some MP3s because of how each
   handles the decoder delay, so measure on the same timeline the player uses.
+
+## Integrating into MajdataPlay
+
+This package only needs PCM and the chart, so MajdataPlay needs one addition to its audio layer to
+expose PCM plus a small service. A step-by-step guide with the exact files, code and verification
+steps is in [Documentation~/MajdataPlay.md](Documentation~/MajdataPlay.md).
 
 ## Building
 
