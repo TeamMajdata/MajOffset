@@ -106,7 +106,8 @@ namespace MajOffset
                     return OffsetConfidence.Unreliable;
                 }
 
-                if (!(NoteScatterMilliseconds <= 15.0) || BeyondWindow)
+                if (!(NoteScatterMilliseconds <= 15.0) || BeyondWindow ||
+                    (!double.IsNaN(DriftMilliseconds) && DriftMilliseconds > 25.0))
                 {
                     return OffsetConfidence.Unreliable;
                 }

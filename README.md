@@ -52,7 +52,7 @@ detected, not averaged away:
 |---|---|
 | `NoteScatterMilliseconds > 15` | the notes do not agree on any one offset |
 | `CombContrast < 1.10` | no offset stands out at all (the notes are not on attacks) |
-| `DriftMilliseconds > 12` | one part of the chart disagrees with another |
+| `DriftMilliseconds > 25` | one part of the chart disagrees with another (12–25 only drops to `Medium`) |
 | `BeyondWindow` | the best fit is at the edge, so the real answer is probably larger |
 
 For scale, on a set of 19 charts the reliable ones sat at 3.6–10.4 ms scatter, while a chart with
