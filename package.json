@@ -1,0 +1,9 @@
+{
+  "name": "net.majdata.majoffset",
+  "displayName": "MajOffset",
+  "version": "0.1.0",
+  "unity": "6000.0",
+  "description": "Beat-grid offset measurement for Simai charts: compares a chart's declared offset with the audio.",
+  "license": "GPL-3.0-only",
+  "dependencies": {}
+}
