@@ -1,5 +1,5 @@
 ﻿using System;
-using System.Collections.Generic;
+using System.Buffers;
 
 namespace MajOffset
 {
@@ -91,7 +91,7 @@ namespace MajOffset
         public bool BeyondWindow { get; internal set; }
 
         /// <summary>Gets the rival offsets that scored well, best first.</summary>
-        public IReadOnlyList<OffsetCandidate> Candidates { get; internal set; } = Array.Empty<OffsetCandidate>();
+        public OffsetCandidate[] Candidates { get; internal set; } = Array.Empty<OffsetCandidate>();
 
         /// <summary>Gets whether a rival offset scores nearly as well as the best one.</summary>
         public bool HasCompetingCandidate { get; internal set; }
@@ -136,17 +136,130 @@ namespace MajOffset
     /// wrong tempo-change position makes them jump — is reported as
     /// <see cref="OffsetConfidence.Unreliable"/> instead of being forced into one number.
     /// The input must be mono at <see cref="SampleRate"/>; BASS resamples to that rate while it decodes.
+    /// An instance owns its working buffers, so analysing many charts in a row does not allocate after
+    /// the first call. <see cref="Analyze"/> uses one instance per thread for callers that do not keep one.
     /// </remarks>
-    public static class OffsetAnalyzer
+    public sealed class OffsetAnalyzer : IDisposable
     {
         /// <summary>The sample rate the analyzer expects, in hertz.</summary>
         public const int SampleRate = 16000;
 
+        /// <summary>The STFT window length in samples, 16 ms at 16 kHz.</summary>
+        private const int WindowLength = 256;
+
+        /// <summary>The hop between frames in samples, 4 ms at 16 kHz.</summary>
+        private const int HopLength = 64;
+
+        /// <summary>The smoothing applied to every band, in seconds.</summary>
+        private const double SmoothingSeconds = 0.008;
+
+        /// <summary>The width of one folded phase bin, in milliseconds.</summary>
+        private const double BinMilliseconds = 2.0;
+
         /// <summary>The smallest search radius, in seconds, used when the notes are very dense.</summary>
         private const double MinWindowSeconds = 0.10;
 
-        /// <summary>The largest search radius, in seconds. Beyond this the answer is not a small correction any more.</summary>
-        private const double MaxWindowSeconds = 0.2;
+        /// <summary>The largest search radius, in seconds.</summary>
+        private const double MaxWindowSeconds = 0.20;
+
+        /// <summary>The half width of the window a note is measured in, in seconds.</summary>
+        private const double ResidualWindowSeconds = 0.04;
+
+        private const int MaxPeaks = 4;
+
+        private static readonly float[] s_window = CreateWindow();
+        private static readonly int s_bins = WindowLength / 2 + 1;
+        private static readonly int s_lowFrom;
+        private static readonly int s_lowTo;
+        private static readonly int s_highFrom;
+        private static readonly int s_highTo;
+
+        [ThreadStatic]
+        private static OffsetAnalyzer? t_shared;
+
+        static OffsetAnalyzer()
+        {
+            var frequencies = new float[s_bins];
+            for (var k = 0; k < s_bins; k++)
+            {
+                frequencies[k] = (float)(k * SampleRate / (double)WindowLength);
+            }
+
+            (s_lowFrom, s_lowTo) = Band(frequencies, 30f, 160f);
+            (s_highFrom, s_highTo) = Band(frequencies, 2000f, 8000f);
+        }
+
+        private static float[] CreateWindow()
+        {
+            var window = new float[WindowLength];
+            for (var i = 0; i < WindowLength; i++)
+            {
+                window[i] = 0.5f * (1f - MathF.Cos(2f * MathF.PI * i / (WindowLength - 1)));
+            }
+
+            return window;
+        }
+
+        private static (int From, int To) Band(float[] frequencies, float from, float to)
+        {
+            var start = 0;
+            while (start < frequencies.Length && frequencies[start] < from)
+            {
+                start++;
+            }
+
+            var end = frequencies.Length - 1;
+            while (end >= 0 && frequencies[end] > to)
+            {
+                end--;
+            }
+
+            return (Math.Max(start, 0), Math.Max(end, start));
+        }
+
+        private readonly RealFft _fft = new(WindowLength);
+        private readonly float[] _frame = new float[WindowLength];
+        private readonly float[] _previousMagnitude = new float[s_bins];
+        private readonly double[] _peakDelta = new double[MaxPeaks];
+        private readonly double[] _peakScore = new double[MaxPeaks];
+
+        private float[] _time = Array.Empty<float>();
+        private float[] _full = Array.Empty<float>();
+        private float[] _low = Array.Empty<float>();
+        private float[] _high = Array.Empty<float>();
+        private int _frameCount;
+        private float[] _notes = Array.Empty<float>();
+        private double[] _scores = Array.Empty<double>();
+        private double[] _sorted = Array.Empty<double>();
+        private double[] _residuals = Array.Empty<double>();
+        private double[] _residualSorted = Array.Empty<double>();
+        private float[] _smoothScratch = Array.Empty<float>();
+        private int _peakCount;
+        private bool _disposed;
+
+        /// <summary>Creates an analyzer with its own reusable working buffers.</summary>
+        public OffsetAnalyzer()
+        {
+        }
+
+        /// <summary>
+        /// Measures with a shared analyzer of the calling thread. Callers that measure repeatedly
+        /// should keep an <see cref="OffsetAnalyzer"/> of their own and call <see cref="Analyze"/> on it.
+        /// </summary>
+        /// <param name="pcm16kMono">The mono samples at <see cref="SampleRate"/>.</param>
+        /// <param name="noteTimesSeconds">The chart-relative note times.</param>
+        /// <param name="givenOffsetSeconds">The offset the chart declares, in seconds.</param>
+        /// <param name="options">Overrides for the calibrated defaults; null uses them.</param>
+        /// <returns>The comparison.</returns>
+        public static OffsetAnalysisResult Analyze(
+            ReadOnlySpan<float> pcm16kMono,
+            ReadOnlySpan<double> noteTimesSeconds,
+            double givenOffsetSeconds,
+            OffsetAnalysisOptions? options = null)
+        {
+            var analyzer = t_shared ??= new OffsetAnalyzer();
+            return analyzer.Measure(pcm16kMono, noteTimesSeconds, givenOffsetSeconds, options);
+        }
 
         /// <summary>Measures how far a chart's declared offset is from the audio.</summary>
         /// <param name="pcm16kMono">The mono samples at <see cref="SampleRate"/>.</param>
@@ -157,108 +270,277 @@ namespace MajOffset
         /// <param name="givenOffsetSeconds">The offset the chart declares, in seconds.</param>
         /// <param name="options">Overrides for the calibrated defaults; null uses them.</param>
         /// <returns>The comparison.</returns>
-        /// <exception cref="ArgumentException">The audio is too short or its sample rate is wrong.</exception>
-        public static OffsetAnalysisResult Analyze(
+        /// <exception cref="ArgumentException">The audio is too short.</exception>
+        /// <exception cref="ObjectDisposedException">This analyzer has been disposed.</exception>
+        public OffsetAnalysisResult Measure(
             ReadOnlySpan<float> pcm16kMono,
             ReadOnlySpan<double> noteTimesSeconds,
             double givenOffsetSeconds,
             OffsetAnalysisOptions? options = null)
         {
-            options ??= new OffsetAnalysisOptions();
-            var envelope = OnsetEnvelopeBuilder.Build(pcm16kMono, SampleRate);
-            var end = envelope.Time[^1];
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(OffsetAnalyzer));
+            }
 
-            var notes = new List<float>(noteTimesSeconds.Length);
+            options ??= new OffsetAnalysisOptions();
+            BuildEnvelope(pcm16kMono);
+            var end = _time[_frameCount - 1];
+
+            var noteCount = 0;
+            EnsureNotes(noteTimesSeconds.Length);
             foreach (var chartTime in noteTimesSeconds)
             {
                 var audioTime = givenOffsetSeconds + chartTime;
                 if (audioTime >= 0 && audioTime <= end)
                 {
-                    notes.Add((float)audioTime);
+                    _notes[noteCount++] = (float)audioTime;
                 }
             }
 
             var window = options.SearchWindowMilliseconds is { } requested
                 ? requested / 1000.0
-                : WindowFromNotes(notes);
+                : WindowFromNotes(_notes, noteCount);
 
-            var empty = new OffsetAnalysisResult
+            var result = new OffsetAnalysisResult
             {
                 GivenOffsetSeconds = givenOffsetSeconds,
                 EstimatedOffsetSeconds = double.NaN,
                 DeltaMilliseconds = double.NaN,
-                NoteCount = notes.Count,
+                NoteCount = noteCount,
                 SearchWindowMilliseconds = window * 1000.0,
             };
-            if (notes.Count < Math.Max(options.MinimumNotes, 8))
+            if (noteCount < Math.Max(options.MinimumNotes, 8))
             {
-                return empty;
+                return result;
             }
 
-            var all = notes.ToArray();
-            var scan = Scan(envelope, all, window);
-            var delta = scan.Best - options.DetectorBiasMilliseconds / 1000.0;
-            var residuals = Residuals(envelope, all, delta);
+            var notes = new ReadOnlySpan<float>(_notes, 0, noteCount);
+            Scan(notes, window, 0.0, out var best, out var bestScore, out var contrast, out var competing);
+            var delta = best;
 
-            var candidates = new List<OffsetCandidate>(scan.Peaks.Count);
-            foreach (var peak in scan.Peaks)
+            var candidates = new OffsetCandidate[_peakCount];
+            for (var i = 0; i < _peakCount; i++)
             {
-                candidates.Add(new OffsetCandidate(
-                    (peak.Delta - options.DetectorBiasMilliseconds / 1000.0) * 1000.0,
-                    peak.Score / Math.Max(scan.BestScore, 1e-9)));
+                candidates[i] = new OffsetCandidate(
+                    (_peakDelta[i] - options.DetectorBiasMilliseconds / 1000.0) * 1000.0,
+                    _peakScore[i] / Math.Max(bestScore, 1e-9));
             }
 
-            return new OffsetAnalysisResult
-            {
-                GivenOffsetSeconds = givenOffsetSeconds,
-                EstimatedOffsetSeconds = givenOffsetSeconds + delta,
-                DeltaMilliseconds = delta * 1000.0,
-                CombContrast = scan.Contrast,
-                NoteScatterMilliseconds = residuals,
-                DriftMilliseconds = QuarterDrift(envelope, all, delta, window),
-                NoteCount = all.Length,
-                SearchWindowMilliseconds = window * 1000.0,
-                BeyondWindow = Math.Abs(scan.Best) > 0.9 * window,
-                Candidates = candidates,
-                HasCompetingCandidate = scan.Competing,
-            };
+            var scatter = Residuals(notes, delta);
+            var drift = QuarterDrift(notes, delta, window);
+
+            result.EstimatedOffsetSeconds = givenOffsetSeconds + delta;
+            result.DeltaMilliseconds = delta * 1000.0;
+            result.CombContrast = contrast;
+            result.NoteScatterMilliseconds = scatter;
+            result.DriftMilliseconds = drift;
+            result.BeyondWindow = Math.Abs(best) > 0.9 * window;
+            result.Candidates = candidates;
+            result.HasCompetingCandidate = competing;
+            return result;
         }
 
-        /// <summary>Half the median distance between consecutive notes, clamped to a usable radius.</summary>
-        private static double WindowFromNotes(List<float> notes)
+        /// <summary>Releases the working buffers; the instance cannot be used afterwards.</summary>
+        public void Dispose()
         {
-            var gaps = new List<double>(notes.Count);
-            for (var i = 1; i < notes.Count; i++)
+            if (_disposed)
             {
-                var gap = notes[i] - notes[i - 1];
-                if (gap > 1e-4)
-                {
-                    gaps.Add(gap);
-                }
+                return;
             }
 
-            if (gaps.Count == 0)
+            _disposed = true;
+            _time = _full = _low = _high = Array.Empty<float>();
+            _notes = Array.Empty<float>();
+            _scores = _sorted = Array.Empty<double>();
+            _residuals = _residualSorted = Array.Empty<double>();
+            _smoothScratch = Array.Empty<float>();
+        }
+
+        private void EnsureNotes(int count)
+        {
+            if (_notes.Length < count)
+            {
+                _notes = new float[Math.Max(count, _notes.Length * 2)];
+            }
+        }
+
+        private static double WindowFromNotes(ReadOnlySpan<float> notes, int count)
+        {
+            if (count < 2)
             {
                 return MaxWindowSeconds / 2;
             }
 
-            gaps.Sort();
-            var median = gaps[gaps.Count / 2];
-            return Math.Clamp(median / 2.0, MinWindowSeconds, MaxWindowSeconds);
+            // The median gap is estimated from a fixed-size sample of the gaps, so no buffer grows with the chart.
+            const int MaxSamples = 512;
+            var stride = Math.Max(1, count / MaxSamples);
+            Span<float> gaps = stackalloc float[MaxSamples];
+            var gapCount = 0;
+            for (var i = stride; i < count && gapCount < MaxSamples; i += stride)
+            {
+                var gap = notes[i] - notes[i - stride];
+                if (gap > 1e-6f)
+                {
+                    gaps[gapCount++] = gap / stride;
+                }
+            }
+
+            if (gapCount == 0)
+            {
+                return MaxWindowSeconds / 2;
+            }
+
+            // Insertion sort: at most 512 gaps, and no allocation.
+            for (var i = 1; i < gapCount; i++)
+            {
+                var value = gaps[i];
+                var j = i - 1;
+                while (j >= 0 && gaps[j] > value)
+                {
+                    gaps[j + 1] = gaps[j];
+                    j--;
+                }
+
+                gaps[j + 1] = value;
+            }
+
+            return Math.Clamp(gaps[gapCount / 2] / 2.0, MinWindowSeconds, MaxWindowSeconds);
         }
 
-        /// <summary>Scores every offset in the radius and returns the best one plus the rivals.</summary>
-        private static (double Best, double BestScore, double Contrast, bool Competing,
-                        List<(double Delta, double Score)> Peaks)
-            Scan(OnsetEnvelope envelope, ReadOnlySpan<float> audioTimes, double window)
+        private void BuildEnvelope(ReadOnlySpan<float> pcm)
+        {
+            if (pcm.Length < WindowLength * 2)
+            {
+                throw new ArgumentException("The track is too short to analyze.", nameof(pcm));
+            }
+
+            var frameCount = 1 + (pcm.Length - WindowLength) / HopLength;
+            if (_time.Length < frameCount)
+            {
+                var capacity = Math.Max(frameCount, _time.Length * 2);
+                _time = new float[capacity];
+                _full = new float[capacity];
+                _low = new float[capacity];
+                _high = new float[capacity];
+            }
+
+            _frameCount = frameCount;
+            Array.Clear(_previousMagnitude, 0, _previousMagnitude.Length);
+
+            for (var f = 0; f < frameCount; f++)
+            {
+                var offset = f * HopLength;
+                for (var i = 0; i < WindowLength; i++)
+                {
+                    _frame[i] = pcm[offset + i] * s_window[i];
+                }
+
+                var magnitude = _fft.Magnitude(_frame);
+                if (f > 0)
+                {
+                    var full = 0f;
+                    var low = 0f;
+                    var high = 0f;
+                    for (var k = 0; k < s_bins; k++)
+                    {
+                        var change = magnitude[k] - _previousMagnitude[k];
+                        if (change <= 0f)
+                        {
+                            continue;
+                        }
+
+                        full += change;
+                        if (k >= s_lowFrom && k <= s_lowTo)
+                        {
+                            low += change;
+                        }
+                        else if (k >= s_highFrom && k <= s_highTo)
+                        {
+                            high += change;
+                        }
+                    }
+
+                    _full[f] = full;
+                    _low[f] = low;
+                    _high[f] = high;
+                }
+
+                magnitude.CopyTo(_previousMagnitude);
+                _time[f] = (f * HopLength + WindowLength / 2) / (float)SampleRate;
+            }
+
+            Smooth(_full, frameCount);
+            Smooth(_low, frameCount);
+            Smooth(_high, frameCount);
+        }
+
+        /// <summary>Gaussian smoothing in place over the first <paramref name="count"/> frames.</summary>
+        private void Smooth(float[] values, int count)
+        {
+            var dt = HopLength / (float)SampleRate;
+            var radius = Math.Max(1, (int)MathF.Round(3f * (float)SmoothingSeconds / dt));
+            var inverse = 1f / (float)(SmoothingSeconds * SmoothingSeconds);
+            var weightSum = 0f;
+            Span<float> weights = stackalloc float[2 * radius + 1];
+            for (var i = -radius; i <= radius; i++)
+            {
+                var x = i * dt;
+                var w = MathF.Exp(-0.5f * x * x * inverse);
+                weights[i + radius] = w;
+                weightSum += w;
+            }
+
+            if (_smoothScratch.Length < count)
+            {
+                _smoothScratch = new float[Math.Max(count, _smoothScratch.Length * 2)];
+            }
+
+            var source = _smoothScratch;
+            Array.Copy(values, source, count);
+            for (var i = 0; i < count; i++)
+            {
+                var sum = 0f;
+                for (var j = -radius; j <= radius; j++)
+                {
+                    var index = i + j;
+                    if ((uint)index < (uint)count)
+                    {
+                        sum += source[index] * weights[j + radius];
+                    }
+                }
+
+                values[i] = sum / weightSum;
+            }
+        }
+
+        /// <summary>
+        /// Scores every offset in the radius around <paramref name="center"/> and keeps the best one
+        /// plus the rivals. Results go to <see cref="_peakDelta"/> and <see cref="_peakScore"/>.
+        /// </summary>
+        private void Scan(
+            ReadOnlySpan<float> notes,
+            double radius,
+            double center,
+            out double best,
+            out double bestScore,
+            out double contrast,
+            out bool competing)
         {
             const double step = 0.001;
-            var steps = Math.Max(1, (int)Math.Ceiling(window / step));
-            var scores = new double[steps * 2 + 1];
+            var steps = Math.Max(1, (int)Math.Ceiling(radius / step));
+            var length = steps * 2 + 1;
+            if (_scores.Length < length)
+            {
+                _scores = new double[length];
+                _sorted = new double[length];
+            }
+
+            var scores = _scores;
             var bestIndex = 0;
             for (var i = -steps; i <= steps; i++)
             {
-                var score = ScoreAt(envelope, audioTimes, i * step);
+                var score = ScoreAt(notes, center + i * step);
                 scores[i + steps] = score;
                 if (score > scores[bestIndex])
                 {
@@ -266,9 +548,9 @@ namespace MajOffset
                 }
             }
 
-            var bestScore = scores[bestIndex];
-            var best = (bestIndex - steps) * step;
-            if (bestIndex > 0 && bestIndex < scores.Length - 1)
+            bestScore = scores[bestIndex];
+            best = center + (bestIndex - steps) * step;
+            if (bestIndex > 0 && bestIndex < length - 1)
             {
                 var y0 = scores[bestIndex - 1];
                 var y1 = scores[bestIndex];
@@ -280,43 +562,65 @@ namespace MajOffset
                 }
             }
 
-            var sorted = (double[])scores.Clone();
-            Array.Sort(sorted);
-            var median = sorted[sorted.Length / 2];
-            var contrast = bestScore / Math.Max(median, 1e-9);
+            Array.Copy(scores, _sorted, length);
+            Array.Sort(_sorted, 0, length);
+            var median = _sorted[length / 2];
+            contrast = bestScore / Math.Max(median, 1e-9);
 
-            var peaks = new List<(double Delta, double Score)>();
-            for (var i = 1; i < scores.Length - 1; i++)
+            _peakCount = 0;
+            for (var i = 1; i < length - 1 && _peakCount < MaxPeaks; i++)
             {
-                if (scores[i] >= scores[i - 1] && scores[i] >= scores[i + 1] && scores[i] > median)
+                if (scores[i] < scores[i - 1] || scores[i] < scores[i + 1] || scores[i] <= median)
                 {
-                    peaks.Add(((i - steps) * step, scores[i]));
+                    continue;
                 }
+
+                InsertPeak(center + (i - steps) * step, scores[i]);
             }
 
-            peaks.Sort((a, b) => b.Score.CompareTo(a.Score));
-            var competing = peaks.Count > 1 && peaks[1].Score >= 0.95 * bestScore;
-            if (peaks.Count > 4)
-            {
-                peaks.RemoveRange(4, peaks.Count - 4);
-            }
-
-            return (best, bestScore, contrast, competing, peaks);
+            competing = _peakCount > 1 && _peakScore[1] >= 0.95 * bestScore;
         }
 
-        private static double ScoreAt(OnsetEnvelope envelope, ReadOnlySpan<float> audioTimes, double delta)
+        private void InsertPeak(double delta, double score)
         {
-            var time = envelope.Time;
-            var values = envelope.Full;
-            var dt = time[1] - time[0];
-            var start = time[0];
+            var position = _peakCount;
+            while (position > 0 && _peakScore[position - 1] < score)
+            {
+                position--;
+            }
+
+            if (position >= MaxPeaks)
+            {
+                return;
+            }
+
+            var last = Math.Min(_peakCount, MaxPeaks - 1);
+            for (var i = last; i > position; i--)
+            {
+                _peakScore[i] = _peakScore[i - 1];
+                _peakDelta[i] = _peakDelta[i - 1];
+            }
+
+            _peakScore[position] = score;
+            _peakDelta[position] = delta;
+            if (_peakCount < MaxPeaks)
+            {
+                _peakCount++;
+            }
+        }
+
+        private double ScoreAt(ReadOnlySpan<float> notes, double delta)
+        {
+            var dt = HopLength / (float)SampleRate;
+            var start = _time[0];
+            var values = _full;
             var total = 0.0;
             var counted = 0;
-            foreach (var audioTime in audioTimes)
+            foreach (var note in notes)
             {
-                var x = (audioTime + delta - start) / dt;
+                var x = (note + delta - start) / dt;
                 var index = (int)x;
-                if (index < 0 || index + 1 >= values.Length)
+                if (index < 0 || index + 1 >= _frameCount)
                 {
                     continue;
                 }
@@ -330,21 +634,24 @@ namespace MajOffset
         }
 
         /// <summary>Measures how tightly the onsets sit around the notes at a given offset.</summary>
-        private static double Residuals(OnsetEnvelope envelope, ReadOnlySpan<float> audioTimes, double delta)
+        private double Residuals(ReadOnlySpan<float> notes, double delta)
         {
-            var time = envelope.Time;
-            var values = envelope.Full;
-            var dt = time[1] - time[0];
-            var start = time[0];
-            const double window = 0.04;
-            var residuals = new List<double>(audioTimes.Length);
-
-            foreach (var audioTime in audioTimes)
+            var dt = HopLength / (float)SampleRate;
+            var start = _time[0];
+            var values = _full;
+            if (_residuals.Length < notes.Length)
             {
-                var center = audioTime + delta;
-                var from = (int)((center - window - start) / dt);
-                var to = (int)((center + window - start) / dt);
-                if (from < 1 || to >= values.Length - 1)
+                _residuals = new double[notes.Length];
+                _residualSorted = new double[notes.Length];
+            }
+
+            var count = 0;
+            foreach (var note in notes)
+            {
+                var center = note + delta;
+                var from = (int)((center - ResidualWindowSeconds - start) / dt);
+                var to = (int)((center + ResidualWindowSeconds - start) / dt);
+                if (from < 1 || to >= _frameCount - 1)
                 {
                     continue;
                 }
@@ -371,38 +678,34 @@ namespace MajOffset
                 var denominator = y0 - 2 * y1 + y2;
                 var fraction = Math.Abs(denominator) > 1e-12 ? 0.5 * (y0 - y2) / denominator : 0.0;
                 fraction = Math.Clamp(fraction, -0.5, 0.5);
-                residuals.Add(time[index] + fraction * dt - center);
+                _residuals[count++] = _time[index] + fraction * dt - center;
             }
 
-            if (residuals.Count == 0)
+            if (count == 0)
             {
                 return double.NaN;
             }
 
-            var sorted = residuals.ToArray();
-            Array.Sort(sorted);
-            var median = sorted[sorted.Length / 2];
-            for (var i = 0; i < sorted.Length; i++)
+            Array.Copy(_residuals, _residualSorted, count);
+            Array.Sort(_residualSorted, 0, count);
+            var median = _residualSorted[count / 2];
+            for (var i = 0; i < count; i++)
             {
-                sorted[i] = Math.Abs(sorted[i] - median);
+                _residualSorted[i] = Math.Abs(_residuals[i] - median);
             }
 
-            Array.Sort(sorted);
-            return sorted[sorted.Length / 2] * 1.4826 * 1000.0;
+            Array.Sort(_residualSorted, 0, count);
+            return _residualSorted[count / 2] * 1.4826 * 1000.0;
         }
 
         /// <summary>
         /// Measures the offset separately over the four quarters of the chart and returns how far they
         /// disagree. A chart whose notes drift or jump against the audio shows up here.
         /// </summary>
-        private static double QuarterDrift(
-            OnsetEnvelope envelope,
-            ReadOnlySpan<float> audioTimes,
-            double delta,
-            double window)
+        private double QuarterDrift(ReadOnlySpan<float> notes, double delta, double window)
         {
             var radius = Math.Min(window, 0.05);
-            var quarter = audioTimes.Length / 4;
+            var quarter = notes.Length / 4;
             if (quarter < 8)
             {
                 return double.NaN;
@@ -412,11 +715,11 @@ namespace MajOffset
             var max = double.MinValue;
             for (var i = 0; i < 4; i++)
             {
-                var slice = audioTimes.Slice(i * quarter, i == 3 ? audioTimes.Length - 3 * quarter : quarter);
-                var scan = Scan(envelope, slice, radius);
-                var local = scan.Best - delta;
-                min = Math.Min(min, local);
-                max = Math.Max(max, local);
+                var start = i * quarter;
+                var length = i == 3 ? notes.Length - 3 * quarter : quarter;
+                Scan(notes.Slice(start, length), radius, 0.0, out var local, out _, out _, out _);
+                min = Math.Min(min, local - delta);
+                max = Math.Max(max, local - delta);
             }
 
             return (max - min) * 1000.0;

@@ -3,7 +3,9 @@
 Beat-grid offset measurement for Simai charts. Given the PCM of a track, the chart's note times
 and the `&first` it declares, it reports how far the declared offset is from the audio.
 
-The tempo is never used. The notes already say where the author meant every hit to be, and the
+The analyzer owns its working buffers: after the first call on a track, an analysis allocates only the
+result object. Keep one `OffsetAnalyzer` instance to analyze many charts in a row (the static
+`Analyze` uses one per thread).\n\nThe tempo is never used. The notes already say where the author meant every hit to be, and the
 only unknown is a uniform shift, so the analysis is a one-dimensional score over the offset:
 
 ```
